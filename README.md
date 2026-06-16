@@ -12,9 +12,19 @@ Tool tạo QR code cho điểm tọa độ GCP. QR có logo ở giữa lấy t�
 
 ## Local Run
 
+Tạo môi trường Python độc lập:
+
 ```bash
-/Users/cuong/miniforge3/bin/python -m pip install -r requirements.txt
-/Users/cuong/miniforge3/bin/python gcp_qr_web.py --host 127.0.0.1 --port 8000
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Chạy web UI:
+
+```bash
+python gcp_qr_web.py --host 127.0.0.1 --port 8000
 ```
 
 Mở:
@@ -24,12 +34,6 @@ http://127.0.0.1:8000
 ```
 
 ## Docker Compose
-
-Nếu Docker CLI chưa nằm trong `PATH` trên macOS Docker Desktop:
-
-```bash
-export PATH=/Applications/Docker.app/Contents/Resources/bin:$PATH
-```
 
 Build và chạy:
 
@@ -54,7 +58,7 @@ http://127.0.0.1:8000
 Tạo QR chứa Google Maps URL:
 
 ```bash
-/Users/cuong/miniforge3/bin/python gcp_qr.py \
+python gcp_qr.py \
   --mode maps-url \
   --lat 21.47672 \
   --long 106.11277 \
@@ -64,7 +68,7 @@ Tạo QR chứa Google Maps URL:
 Tạo PDF in 100 mm ở 600 DPI:
 
 ```bash
-/Users/cuong/miniforge3/bin/python gcp_qr.py \
+python gcp_qr.py \
   --mode maps-url \
   --lat 21.47672 \
   --long 106.11277 \
@@ -88,3 +92,7 @@ https://maps.google.com/local?q=21.47672,106.11277
 ```
 
 Web UI cũng hỗ trợ paste link chia sẻ Google Maps dạng `https://maps.app.goo.gl/...`; server sẽ resolve redirect rồi lấy tọa độ từ URL đích.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
