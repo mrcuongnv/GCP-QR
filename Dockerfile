@@ -10,7 +10,7 @@ COPY requirements.txt ./
 RUN pip install --upgrade pip \
     && pip install -r requirements.txt
 
-COPY gcp_qr_web.py gcp_bnn-mt.pdf ./
+COPY gcp_qr_core.py gcp_qr_web.py gcp_bnn-mt.pdf ./
 
 EXPOSE 8000
 

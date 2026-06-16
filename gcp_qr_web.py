@@ -6,50 +6,12 @@ Standalone web UI for generating GCP QR codes.
 from __future__ import annotations
 
 import argparse
-import io
-import json
-import re
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, quote
 
-try:
-    import qrcode
-    from PIL import Image
-    from qrcode.constants import ERROR_CORRECT_H
-except ModuleNotFoundError as exc:
-    missing = exc.name or "required package"
-    print(
-        f"Missing Python package: {missing}\n"
-        "Install dependencies with:\n"
-        "  /Users/cuong/miniforge3/bin/python -m pip install -r requirements.txt",
-        file=sys.stderr,
-    )
-    raise SystemExit(1) from exc
-
-
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_ICON_PDF = BASE_DIR / "gcp_bnn-mt.pdf"
-DEFAULT_CODE = "2025/DC2-08"
-DEFAULT_LAT = "21.47672"
-DEFAULT_LONG = "106.11277"
-DEFAULT_LOGO_RATIO = 0.22
-DEFAULT_PNG_SIZE = 1400
-DEFAULT_PRINT_SIZE_MM = 100.0
-DEFAULT_DPI = 600
-REDIRECT_TIMEOUT_SECONDS = 10
-GOOGLE_MAPS_SHARE_HOSTS = {
-    "maps.app.goo.gl",
-    "goo.gl",
-}
-
-COORDINATE_PAIR_RE = re.compile(
-    r"(?<!\d)(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)(?!\d)"
-)
+import gcp_qr_core as core
 
 
 HTML = """<!doctype html>
@@ -151,7 +113,7 @@ HTML = """<!doctype html>
 
     .segments {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1fr 1fr;
       gap: 6px;
       padding: 4px;
       border: 1px solid var(--line);
@@ -295,12 +257,16 @@ HTML = """<!doctype html>
       <form id="qrForm" class="stack">
         <div class="segments" aria-label="Input source">
           <label>
-            <input type="radio" name="source" value="coords" checked>
-            <span>Code / Lat / Long</span>
+            <input type="radio" name="source" value="wgs84" checked>
+            <span>WGS84</span>
           </label>
           <label>
             <input type="radio" name="source" value="url">
             <span>Google URL</span>
+          </label>
+          <label>
+            <input type="radio" name="source" value="vn2000">
+            <span>VN-2000</span>
           </label>
         </div>
 
@@ -331,6 +297,57 @@ HTML = """<!doctype html>
             <input name="url_code" value="2025/DC2-08" autocomplete="off">
           </label>
           <p class="hint">Hỗ trợ URL có dạng q=lat,long, query=lat,long, ll=lat,long, /@lat,long hoặc link chia sẻ maps.app.goo.gl.</p>
+        </div>
+
+        <div id="vn2000Panel" class="source-panel stack" hidden>
+          <label>
+            Code
+            <input name="vn2000_code" value="2025/DC2-08" autocomplete="off">
+          </label>
+          <div class="row">
+            <label>
+              Easting / Y (m)
+              <input name="vn2000_easting" inputmode="decimal" autocomplete="off">
+            </label>
+            <label>
+              Northing / X (m)
+              <input name="vn2000_northing" inputmode="decimal" autocomplete="off">
+            </label>
+          </div>
+          <label>
+            Transform method
+            <select name="vn2000_method">
+              <option value="epsg" selected>Source EPSG</option>
+              <option value="custom">Custom central meridian</option>
+            </select>
+          </label>
+          <div id="vn2000EpsgPanel">
+            <label>
+              Source EPSG
+              <input name="source_epsg" placeholder="Example: 3405" autocomplete="off">
+            </label>
+          </div>
+          <div id="vn2000CustomPanel" class="stack" hidden>
+            <label>
+              Central meridian
+              <input name="vn2000_central_meridian" placeholder="Example: 105.75" inputmode="decimal" autocomplete="off">
+            </label>
+            <div class="row">
+              <label>
+                Scale
+                <input name="vn2000_scale" value="0.9999" inputmode="decimal">
+              </label>
+              <label>
+                False easting
+                <input name="vn2000_false_easting" value="500000" inputmode="decimal">
+              </label>
+            </div>
+            <label>
+              False northing
+              <input name="vn2000_false_northing" value="0" inputmode="decimal">
+            </label>
+          </div>
+          <p class="hint">VN-2000 cần đúng EPSG hoặc kinh tuyến trục theo khu vực đo. QR sinh ra luôn dùng WGS84 lat/long cho Google Maps.</p>
         </div>
 
         <label>
@@ -376,6 +393,9 @@ HTML = """<!doctype html>
     const form = document.getElementById('qrForm');
     const coordsPanel = document.getElementById('coordsPanel');
     const urlPanel = document.getElementById('urlPanel');
+    const vn2000Panel = document.getElementById('vn2000Panel');
+    const vn2000EpsgPanel = document.getElementById('vn2000EpsgPanel');
+    const vn2000CustomPanel = document.getElementById('vn2000CustomPanel');
     const preview = document.getElementById('preview');
     const placeholder = document.getElementById('placeholder');
     const errorBox = document.getElementById('error');
@@ -384,8 +404,14 @@ HTML = """<!doctype html>
     let currentObjectUrl = null;
 
     function setSource(source) {
-      coordsPanel.hidden = source !== 'coords';
+      coordsPanel.hidden = source !== 'wgs84';
       urlPanel.hidden = source !== 'url';
+      vn2000Panel.hidden = source !== 'vn2000';
+    }
+
+    function setVn2000Method(method) {
+      vn2000EpsgPanel.hidden = method !== 'epsg';
+      vn2000CustomPanel.hidden = method !== 'custom';
     }
 
     function clearObjectUrl() {
@@ -403,6 +429,8 @@ HTML = """<!doctype html>
       data.set('output_format', format);
       if (data.get('source') === 'url') {
         data.set('code', data.get('url_code') || '');
+      } else if (data.get('source') === 'vn2000') {
+        data.set('code', data.get('vn2000_code') || '');
       }
 
       try {
@@ -442,6 +470,8 @@ HTML = """<!doctype html>
     form.addEventListener('change', (event) => {
       if (event.target.name === 'source') {
         setSource(event.target.value);
+      } else if (event.target.name === 'vn2000_method') {
+        setVn2000Method(event.target.value);
       }
     });
 
@@ -454,197 +484,6 @@ HTML = """<!doctype html>
 """
 
 
-def contain_in_square(image: Image.Image, size: int) -> Image.Image:
-    image = image.convert("RGBA")
-    image.thumbnail((size, size), Image.Resampling.LANCZOS)
-
-    square = Image.new("RGBA", (size, size), (255, 255, 255, 0))
-    square.alpha_composite(image, ((size - image.width) // 2, (size - image.height) // 2))
-    return square
-
-
-def render_pdf_logo(pdf_path: Path, size: int) -> Image.Image:
-    if not pdf_path.exists():
-        raise RuntimeError(f"PDF logo file not found: {pdf_path}")
-
-    try:
-        import fitz
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("PyMuPDF is not installed") from exc
-
-    with fitz.open(pdf_path) as document:
-        if document.page_count == 0:
-            raise RuntimeError(f"{pdf_path} has no pages")
-        page = document.load_page(0)
-        scale = size / max(page.rect.width, page.rect.height)
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
-        image = Image.frombytes("RGBA", (pixmap.width, pixmap.height), pixmap.samples)
-    return contain_in_square(image, size)
-
-
-def validate_coordinates(lat: str, long: str) -> None:
-    lat_value = float(lat)
-    long_value = float(long)
-
-    if not -90 <= lat_value <= 90:
-        raise ValueError("Latitude must be between -90 and 90.")
-    if not -180 <= long_value <= 180:
-        raise ValueError("Longitude must be between -180 and 180.")
-
-
-def find_coordinate_pair(value: str) -> tuple[str, str] | None:
-    decoded = unquote(value)
-    for match in COORDINATE_PAIR_RE.finditer(decoded):
-        lat, long = match.groups()
-        try:
-            validate_coordinates(lat, long)
-        except ValueError:
-            continue
-        return lat, long
-    return None
-
-
-def is_google_maps_share_url(value: str) -> bool:
-    parsed = urlparse(value)
-    return parsed.scheme in ("http", "https") and parsed.netloc.lower() in GOOGLE_MAPS_SHARE_HOSTS
-
-
-def resolve_google_maps_share_url(value: str) -> str:
-    if not is_google_maps_share_url(value):
-        return value
-
-    headers = {
-        "User-Agent": "GCP-QR-Generator/1.0",
-        "Accept": "text/html,*/*",
-    }
-    errors: list[str] = []
-    for method in ("HEAD", "GET"):
-        request_headers = dict(headers)
-        if method == "GET":
-            request_headers["Range"] = "bytes=0-0"
-
-        request = Request(value, headers=request_headers, method=method)
-        try:
-            with urlopen(request, timeout=REDIRECT_TIMEOUT_SECONDS) as response:
-                return response.geturl()
-        except HTTPError as exc:
-            if exc.url and exc.url != value:
-                return exc.url
-            errors.append(f"{method} returned HTTP {exc.code}")
-            if method == "HEAD":
-                continue
-        except URLError as exc:
-            errors.append(f"{method} failed: {exc.reason}")
-            if method == "HEAD":
-                continue
-
-    detail = "; ".join(errors) if errors else "unknown error"
-    raise ValueError(f"Could not resolve Google Maps share URL: {detail}")
-
-
-def parse_google_url_without_redirect(value: str) -> tuple[str, str] | None:
-    parsed = urlparse(value)
-    query = parse_qs(parsed.query)
-    for key in ("q", "query", "ll", "center"):
-        for candidate in query.get(key, []):
-            pair = find_coordinate_pair(candidate)
-            if pair:
-                return pair
-
-    return find_coordinate_pair(value)
-
-
-def parse_google_url(value: str) -> tuple[str, str]:
-    value = value.strip()
-    if not value:
-        raise ValueError("Google Maps URL is required.")
-
-    pair = parse_google_url_without_redirect(value)
-    if pair:
-        return pair
-
-    if is_google_maps_share_url(value):
-        resolved_url = resolve_google_maps_share_url(value)
-        pair = parse_google_url_without_redirect(resolved_url)
-        if pair:
-            return pair
-
-    raise ValueError("Could not find a lat,long pair in the Google Maps URL.")
-
-
-def build_payload(code: str, lat: str, long: str) -> dict[str, str]:
-    if not code.strip():
-        raise ValueError("Code is required for GCP JSON.")
-    validate_coordinates(lat, long)
-    return {"Type": "GCP", "Code": code.strip(), "Lat": lat.strip(), "Long": long.strip()}
-
-
-def build_maps_url(lat: str, long: str) -> str:
-    validate_coordinates(lat, long)
-    return f"https://maps.google.com/local?q={lat.strip()},{long.strip()}"
-
-
-def build_qr_content(mode: str, code: str, lat: str, long: str) -> str:
-    if mode == "maps-url":
-        return build_maps_url(lat, long)
-    if mode == "json":
-        payload = build_payload(code, lat, long)
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    raise ValueError("Invalid QR content mode.")
-
-
-def build_qr_with_logo(qr_text: str, logo: Image.Image, qr_size: int) -> Image.Image:
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=ERROR_CORRECT_H,
-        box_size=20,
-        border=4,
-    )
-    qr.add_data(qr_text)
-    qr.make(fit=True)
-
-    qr_image = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
-    qr_image = qr_image.resize((qr_size, qr_size), Image.Resampling.NEAREST)
-
-    logo_size = round(qr_size * DEFAULT_LOGO_RATIO)
-    logo = contain_in_square(logo, logo_size)
-    padding = round(logo_size * 0.12)
-    background = Image.new(
-        "RGBA",
-        (logo_size + padding * 2, logo_size + padding * 2),
-        (255, 255, 255, 255),
-    )
-    qr_image.alpha_composite(
-        background,
-        ((qr_size - background.width) // 2, (qr_size - background.height) // 2),
-    )
-    qr_image.alpha_composite(
-        logo,
-        ((qr_size - logo.width) // 2, (qr_size - logo.height) // 2),
-    )
-    return qr_image.convert("RGB")
-
-
-def parse_positive_float(value: str, field_name: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise ValueError(f"{field_name} must be a number.") from exc
-    if parsed <= 0:
-        raise ValueError(f"{field_name} must be greater than 0.")
-    return parsed
-
-
-def parse_positive_int(value: str, field_name: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise ValueError(f"{field_name} must be an integer.") from exc
-    if parsed <= 0:
-        raise ValueError(f"{field_name} must be greater than 0.")
-    return parsed
-
-
 def get_first(fields: dict[str, list[str]], key: str, default: str = "") -> str:
     values = fields.get(key)
     if not values:
@@ -653,43 +492,64 @@ def get_first(fields: dict[str, list[str]], key: str, default: str = "") -> str:
 
 
 def generate_from_fields(fields: dict[str, list[str]]) -> tuple[bytes, str, str]:
-    source = get_first(fields, "source", "coords")
+    source = get_first(fields, "source", "wgs84")
     mode = get_first(fields, "mode", "maps-url")
     output_format = get_first(fields, "output_format", "png")
-    code = get_first(fields, "code", DEFAULT_CODE)
+    code = get_first(fields, "code", core.DEFAULT_CODE)
 
     if source == "url":
-        lat, long = parse_google_url(get_first(fields, "google_url"))
+        lat, long = core.parse_google_url(get_first(fields, "google_url"))
+    elif source == "vn2000":
+        method = get_first(fields, "vn2000_method", "epsg")
+        lat, long = core.resolve_wgs84_coordinates(
+            input_crs="vn2000",
+            vn2000_easting=get_first(fields, "vn2000_easting"),
+            vn2000_northing=get_first(fields, "vn2000_northing"),
+            source_epsg=get_first(fields, "source_epsg") if method == "epsg" else None,
+            vn2000_central_meridian=(
+                get_first(fields, "vn2000_central_meridian") if method == "custom" else None
+            ),
+            vn2000_scale=get_first(fields, "vn2000_scale", str(core.DEFAULT_VN2000_SCALE)),
+            vn2000_false_easting=get_first(
+                fields,
+                "vn2000_false_easting",
+                str(core.DEFAULT_VN2000_FALSE_EASTING),
+            ),
+            vn2000_false_northing=get_first(
+                fields,
+                "vn2000_false_northing",
+                str(core.DEFAULT_VN2000_FALSE_NORTHING),
+            ),
+        )
     else:
-        lat = get_first(fields, "lat", DEFAULT_LAT)
-        long = get_first(fields, "long", DEFAULT_LONG)
-        validate_coordinates(lat, long)
+        lat, long = core.resolve_wgs84_coordinates(
+            input_crs="wgs84",
+            lat=get_first(fields, "lat", core.DEFAULT_LAT),
+            long=get_first(fields, "long", core.DEFAULT_LONG),
+        )
 
-    qr_text = build_qr_content(mode, code, lat, long)
+    qr_text = core.build_qr_content(mode, code, lat, long)
 
     if output_format == "pdf":
-        print_size_mm = parse_positive_float(
-            get_first(fields, "print_size_mm", str(DEFAULT_PRINT_SIZE_MM)),
+        print_size_mm = core.parse_positive_float(
+            get_first(fields, "print_size_mm", str(core.DEFAULT_PRINT_SIZE_MM)),
             "Print size",
         )
-        dpi = parse_positive_int(get_first(fields, "dpi", str(DEFAULT_DPI)), "DPI")
+        dpi = core.parse_positive_int(get_first(fields, "dpi", str(core.DEFAULT_DPI)), "DPI")
         qr_size = round(print_size_mm / 25.4 * dpi)
     elif output_format == "png":
-        dpi = DEFAULT_DPI
-        qr_size = DEFAULT_PNG_SIZE
+        dpi = core.DEFAULT_DPI
+        qr_size = core.DEFAULT_QR_SIZE
     else:
         raise ValueError("Output format must be PNG or PDF.")
 
-    logo = render_pdf_logo(DEFAULT_ICON_PDF, round(qr_size * DEFAULT_LOGO_RATIO))
-    qr_image = build_qr_with_logo(qr_text, logo, qr_size)
-
-    buffer = io.BytesIO()
-    if output_format == "pdf":
-        qr_image.save(buffer, "PDF", resolution=dpi)
-        return buffer.getvalue(), "application/pdf", qr_text
-
-    qr_image.save(buffer, "PNG")
-    return buffer.getvalue(), "image/png", qr_text
+    payload, content_type = core.generate_qr_bytes(
+        qr_text,
+        output_format=output_format,
+        qr_size=qr_size,
+        dpi=dpi,
+    )
+    return payload, content_type, qr_text
 
 
 class GCPQRHandler(BaseHTTPRequestHandler):
